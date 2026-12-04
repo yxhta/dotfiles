@@ -21,6 +21,7 @@ alias dkc='docker compose'
 alias kb='kubectl'
 
 alias cc='claude'
+alias ct='claude-team'
 alias cx='codex'
 
 alias mi='mise install'

@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+main_dir="$HOME/.claude"
+team_dir="$HOME/.claude-team"
+
+# Account-scoped state (.claude.json, keychain login, remote-settings.json,
+# policy-limits*, sessions/, daemon*) stays per directory; everything else is
+# shared so both logins behave the same and can resume each other's sessions.
+shared='CLAUDE.md settings.json pstack-models.md statusline.sh
+agents chrome commands dev-mods hooks output-styles plugins rules skills
+projects history.jsonl file-history plans session-env tasks teams'
+
+mkdir -p "$team_dir"
+for item in $shared; do
+  src="$main_dir/$item"
+  dst="$team_dir/$item"
+  [ -e "$src" ] || continue
+  if [ -L "$dst" ]; then
+    continue
+  elif [ -e "$dst" ]; then
+    printf 'claude-team: %s is a real file, not linked to %s\n' "$dst" "$src" >&2
+  else
+    ln -s "$src" "$dst"
+  fi
+done
+
+CLAUDE_CONFIG_DIR="$team_dir" exec claude "$@"
