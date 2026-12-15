@@ -6,57 +6,63 @@ PATH="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/
 # exec keeps $$ as the rex pid, so caffeinate -w never outlives the watcher.
 # --autostart=false: launchd retries until the app has started the server.
 exec rex do --autostart=false --all - pid=$$ <<'EOF'
-local terminal = "com.superlogical.terminal"
-local working = {}
+-- effective_app of OSC 7501 records that count; other programs reporting working are ignored.
+local agents = { ["claude-code"] = true }
 local caffeinate
 
-local function key(block_id, id)
-  return block_id .. "\n" .. (id or "")
+local function log(level, msg)
+  rex.log(level, os.date("%Y-%m-%dT%H:%M:%S ") .. msg)
 end
 
-local function sync()
-  local on = next(working) ~= nil
-  if on and not (caffeinate and caffeinate:running()) then
-    caffeinate = rex.exec.start({ "caffeinate", "-i", "-w", rex.args.pid }, { detach = true })
-  elseif not on and caffeinate then
-    caffeinate:kill()
-    caffeinate = nil
+-- Rex has no aggregate status API, so each check reads every block's records.
+local function agent_working()
+  local sessions, err = rex.call("session.list")
+  if not sessions then
+    return nil, err
   end
-end
-
-local sessions = rex.call("session.list") or { sessions = {} }
-for _, s in ipairs(sessions.sessions) do
-  local blocks = rex.session.list_blocks({ session_id = s.session_id }) or { blocks = {} }
-  for _, b in ipairs(blocks.blocks) do
-    local status = rex.call("block.method", { session_id = s.session_id, block_id = b.block_id, method = "program_status" })
-    for _, r in ipairs(status and status.records or {}) do
-      if r.state == "working" then
-        working[key(b.block_id, r.id)] = true
+  for _, s in ipairs(sessions.sessions or {}) do
+    local blocks, err = rex.session.list_blocks({ session_id = s.session_id })
+    if not blocks then
+      return nil, err
+    end
+    for _, b in ipairs(blocks.blocks or {}) do
+      local status, err = rex.call("block.method", { session_id = s.session_id, block_id = b.block_id, method = "program_status" })
+      if not status then
+        return nil, err
+      end
+      for _, r in ipairs(status.records or {}) do
+        if r.state == "working" and agents[r.effective_app] then
+          return true
+        end
       end
     end
   end
+  return false
 end
-sync()
 
-rex.on(terminal .. ".program_status_changed", function(ctx, ev)
-  working[key(ctx.block_id, ev.id)] = (ev.record and ev.record.state == "working") or nil
-  sync()
-end)
-
-rex.on(terminal .. ".program_status_removed", function(ctx, ev)
-  for _, id in ipairs(ev.ids or {}) do
-    working[key(ctx.block_id, id)] = nil
+-- A failed read keeps the current state; the next event checks again.
+local function sync(reason)
+  local on, err = agent_working()
+  if on == nil then
+    log("warn", "status read failed on " .. reason .. ": " .. tostring(err))
+  elseif on and not (caffeinate and caffeinate:running()) then
+    caffeinate = rex.exec.start({ "caffeinate", "-i", "-w", rex.args.pid }, { detach = true })
+    log("info", "caffeinate on: " .. reason)
+  elseif not on and caffeinate then
+    caffeinate:kill()
+    caffeinate = nil
+    log("info", "caffeinate off: " .. reason)
   end
-  sync()
-end)
+end
 
-rex.on("block_closed", function(ctx, ev)
-  local prefix = ev.block_id .. "\n"
-  for k in pairs(working) do
-    if k:sub(1, #prefix) == prefix then
-      working[k] = nil
-    end
-  end
-  sync()
-end)
+-- --all alone doesn't attach, and block calls fail with 409 until the connection does.
+assert(rex.call("session.attach_all", { event_scope = "all" }))
+sync("startup")
+
+-- Closing a pane that is still working sends block_closed but no program_status_removed.
+for _, event in ipairs({ "com.superlogical.terminal.program_status_changed", "com.superlogical.terminal.program_status_removed", "block_closed" }) do
+  rex.on(event, function()
+    sync(event)
+  end)
+end
 EOF

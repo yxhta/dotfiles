@@ -75,8 +75,11 @@ CPU使用量や採取間のピークは捉えられず、新規・リセット�
 端末の操作は Rex に寄せる。`rex/init.lua` が tmux と同じ `ctrl+s` prefix のキー、
 floating の shell と lazygit、コマンドパレットで選ぶ worktree picker（`worktree` アクション）を
 定義する。`ctrl+s [` は Rex 組み込みのコピーモードに入る。
-LaunchAgent の `bin/rex-caffeinate` は、Rex のペインが program status で `working` を
-報告している間だけ Mac のスリープを止める。LaunchAgent の `bin/agent-timeline-serve` は、
+LaunchAgent の `bin/rex-caffeinate` は、Rex のペインで agent が program status で `working` を
+報告している間だけ Mac のスリープを止める。agent かどうかは record の `effective_app` で判定し、
+対象はスクリプト内の allowlist（いまは `claude-code` のみ）で決める。
+切り替えのたびに、理由を `~/Library/Logs/rex-caffeinate.log` に1行書く。
+LaunchAgent の `bin/agent-timeline-serve` は、
 `~/ghq/github.com/yxhta/agent-timeline` の監視画面を http://127.0.0.1:7700/ で常駐させる。
 チェックアウトがない場合は起動に失敗し、launchd が再試行を続ける。`herdr-app/` は
 移行期間のため残しているが、今後は使わない想定。`hc` と `hc-caffeinate` は削除済み。
