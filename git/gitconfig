@@ -24,6 +24,8 @@
   excludesfile = ~/.gitignore_global
   autocrlf = input
   untrackedCache = true
+  # Parallel lstat costs 2.5x the CPU of a serial scan on a 48k-file repo.
+  preloadIndex = false
 
 [interactive]
   diffFilter = delta --color-only
