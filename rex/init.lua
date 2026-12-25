@@ -68,6 +68,32 @@ local function list_worktrees(main)
   return list
 end
 
+-- The calling pane's directory and its repository's main worktree.
+local function caller_repo(ctx)
+  local cwd = caller_cwd(ctx) or error("the focused pane reports no working directory", 0)
+  return cwd, (git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"):gsub("/%.git$", ""))
+end
+
+local function new_tab(label, cwd)
+  return must(rex.session.new_window({
+    window_label = label,
+    layout = rex.layout.block({ flavor = terminal .. ".shell", options = { cwd = cwd } }),
+  }))
+end
+
+-- Tabs are matched by label (the worktree's directory name), so two repositories
+-- with same-named worktrees in one session share a tab.
+local function open_worktree(path)
+  local name = path:match("[^/]+$")
+  for _, w in ipairs(must(rex.session.view({})).windows or {}) do
+    if w.label == name then
+      must(rex.session.focus_window({ window_id = w.window_id }))
+      return { window_id = w.window_id }
+    end
+  end
+  return { window_id = new_tab(name, path).window_id }
+end
+
 -- Picks a worktree of the calling pane's repository, or creates one for a typed branch name
 -- under ~/.worktrees/<repo>/, then opens it as a tab. branch= skips the picker.
 rex.action({
@@ -75,8 +101,7 @@ rex.action({
   title = "Open or Create Worktree",
   args = { branch = "string?" },
   run = function(ctx, args)
-    local cwd = caller_cwd(ctx) or error("the focused pane reports no working directory", 0)
-    local main = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"):gsub("/%.git$", "")
+    local cwd, main = caller_repo(ctx)
     local repo = main:match("[^/]+$")
     local worktrees = list_worktrees(main)
 
@@ -127,20 +152,122 @@ rex.action({
       end
     end
 
-    -- Tabs are matched by label (the worktree's directory name), so two repositories
-    -- with same-named worktrees in one session share a tab.
-    local name = path:match("[^/]+$")
-    for _, w in ipairs(must(rex.session.view({})).windows or {}) do
-      if w.label == name then
-        must(rex.session.focus_window({ window_id = w.window_id }))
-        return { window_id = w.window_id }
+    return open_worktree(path)
+  end,
+})
+
+local pr_query = [[
+query($review: String!, $mine: String!) {
+  review: search(type: ISSUE, first: 50, query: $review) { nodes { ...pr } }
+  mine: search(type: ISSUE, first: 50, query: $mine) { nodes { ...pr } }
+}
+fragment pr on PullRequest {
+  number title headRefName isDraft isCrossRepository reviewDecision
+  author { login }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+}]]
+local review_text = { APPROVED = "Approved", CHANGES_REQUESTED = "Changes requested" }
+local ci_text = {
+  SUCCESS = "CI passed",
+  FAILURE = "CI failed",
+  ERROR = "CI failed",
+  PENDING = "CI running",
+  EXPECTED = "CI running",
+}
+
+-- Open pull requests of the GitHub repository slug (owner/name), as { review, mine }, each { nodes }.
+local function list_pull_requests(slug)
+  local search = "repo:" .. slug .. " is:pr is:open sort:updated-desc "
+  -- Excluding your own keeps the two lists disjoint; rex.ui.pick rejects duplicate ids.
+  local review = search .. "review-requested:@me -author:@me"
+  local r = must(rex.exec({
+    -- The Rex server's PATH has only the system directories.
+    os.getenv("HOME") .. "/.local/share/mise/shims/gh",
+    "api",
+    "graphql",
+    "-f",
+    "query=" .. pr_query,
+    "-f",
+    "review=" .. review,
+    "-f",
+    "mine=" .. search .. "author:@me",
+  }, { timeout = 20 }))
+  if not r.ok then
+    error("gh: " .. (r.timed_out and "timed out" or r.stderr:gsub("%s+$", "")), 0)
+  end
+  return must(rex.json.decode(r.stdout)).data
+end
+
+local function pull_request_item(pr, icon, request)
+  local rollup = pr.commits.nodes[1].commit.statusCheckRollup
+  local states = {}
+  for _, text in ipairs({
+    request or false,
+    pr.isDraft and "Draft",
+    review_text[pr.reviewDecision] or false,
+    rollup and ci_text[rollup.state] or false,
+  }) do
+    if text then
+      table.insert(states, text)
+    end
+  end
+  return {
+    id = tostring(pr.number),
+    title = "#" .. pr.number .. " " .. pr.title,
+    -- author is null once the account is deleted; GitHub shows those as ghost.
+    subtitle = pr.headRefName .. " · " .. (pr.author and pr.author.login or "ghost"),
+    icon = icon,
+    detail = table.concat(states, " · "),
+  }
+end
+
+-- Picks a pull request awaiting your review or one of your own, then opens its worktree as a tab.
+rex.action({
+  name = "pull_request",
+  title = "Open Pull Request Worktree",
+  run = function(ctx)
+    local _, main = caller_repo(ctx)
+    local origin = git(main, "remote", "get-url", "origin")
+    local slug = origin:gsub("%.git$", ""):match("[^/:]+/[^/]+$")
+      or error("origin is not a GitHub repository: " .. origin, 0)
+
+    local prs = list_pull_requests(slug)
+    local items, by_id = {}, {}
+    local function add(list, icon, request)
+      for _, pr in ipairs(list) do
+        local item = pull_request_item(pr, icon, request)
+        table.insert(items, item)
+        by_id[item.id] = pr
       end
     end
-    local w = must(rex.session.new_window({
-      window_label = name,
-      layout = rex.layout.block({ flavor = terminal .. ".shell", options = { cwd = path } }),
-    }))
-    return { window_id = w.window_id }
+    add(prs.review.nodes, "person", "Review requested")
+    add(prs.mine.nodes, "branch")
+    if #items == 0 then
+      error("no open pull requests of yours or awaiting your review in " .. slug, 0)
+    end
+
+    local id, why = rex.ui.pick({ title = slug .. " pull requests", placeholder = "Filter", items = items })
+    if id == nil then
+      if why == "cancelled" then
+        return
+      end
+      error("pull request picker: " .. why, 0)
+    end
+
+    local pr = by_id[id]
+    if not pr.isCrossRepository then
+      for _, w in ipairs(list_worktrees(main)) do
+        if w.branch == pr.headRefName then
+          return open_worktree(w.path)
+        end
+      end
+    end
+    -- wt runs the user's worktree hooks, which can outlast an action's 30 s limit;
+    -- in the tab they can take their time and their errors stay visible. The label is
+    -- wt's default directory name, so a pick after the worktree exists finds this tab.
+    local tab = new_tab(main:match("[^/]+$") .. "." .. pr.headRefName:gsub("[/\\]", "-"), main)
+    must(rex.block.call(terminal, "write", { block_id = tab.block_ids[1], data = "wt switch pr:" .. id .. "\r" }))
+    return { window_id = tab.window_id }
   end,
 })
 
@@ -173,6 +300,7 @@ rex.bind("ctrl+s>f", "pane.view_activity")
 rex.bind("ctrl+s>[", "pane.copy_mode.enter")
 rex.bind("ctrl+s>shift+o", "worktree")
 rex.bind("ctrl+s>shift+g", "worktree")
+rex.bind("ctrl+s>shift+p", "pull_request")
 rex.bind("ctrl+s>b", "pane.move_to_new_tab")
 rex.bind("ctrl+s>c", "client.tab.new")
 rex.bind("ctrl+s>,", "client.tab.rename")

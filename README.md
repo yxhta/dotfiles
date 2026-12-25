@@ -73,7 +73,8 @@ CPU使用量や採取間のピークは捉えられず、新規・リセット�
 ## Terminal (Rex)
 
 端末の操作は Rex に寄せる。`rex/init.lua` が tmux と同じ `ctrl+s` prefix のキー、
-floating の shell と lazygit、コマンドパレットで選ぶ worktree picker（`worktree` アクション）を
+floating の shell と lazygit、コマンドパレットで選ぶ worktree picker（`worktree` アクション）と、
+自分の PR やレビュー依頼された PR を選んでその worktree を開く picker（`pull_request` アクション）を
 定義する。`ctrl+s [` は Rex 組み込みのコピーモードに入る。
 LaunchAgent の `bin/rex-caffeinate` は、Rex のペインで agent が program status で `working` を
 報告している間だけ Mac のスリープを止める。agent かどうかは record の `effective_app` で判定し、
